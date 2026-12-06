@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 from __future__ import print_function
-import json, requests, os, threading, time
+import gzip, json, requests, os, threading, time, urllib3, zlib
 import orjson
 from requests.adapters import HTTPAdapter
 from datetime import datetime
@@ -172,6 +172,14 @@ class MegaData:
         self.request_interval = 1 / 50
         self.next_request_at = 0.0
         self.rate_lock = threading.Lock()
+        # what parse_dump keeps: every listing the alert checks could match
+        self.parse_lock = threading.Lock()
+        self.wanted_items = set(self.DESIRED_ITEMS)
+        for ilvl_rule in self.DESIRED_ILVL_LIST:
+            self.wanted_items |= set(ilvl_rule["item_ids"])
+        self.wanted_pets = set(self.DESIRED_PETS) | {
+            pet["petID"] for pet in self.DESIRED_PET_ILVL_LIST
+        }
         # # no longer need this it works better without using upload timers from the api
         # self.upload_timers = get_update_timers_backup(self.REGION, self.NO_RUSSIAN_REALMS)
 
@@ -895,15 +903,41 @@ class MegaData:
                     print(f"The exception was:", ex)
             return auction_info
 
-    @staticmethod
-    def parse_dump(req):
+    def parse_dump(self, req):
+        # Dumps are ~9x smaller gzipped, so threads waiting on a parse hold the
+        # gzipped bytes. One read and one gunzip also skip req.content, which
+        # inflates a dump in 10 KB pieces: slow, and it fragments the heap.
+        gzipped = req.headers.get("Content-Encoding") == "gzip"
         try:
-            return orjson.loads(req.content)
-        except orjson.JSONDecodeError as ex:
-            # a RequestException, so @retry refetches a truncated dump
-            raise requests.exceptions.JSONDecodeError(
-                f"bad JSON from {req.url}: {ex}", ex.doc, ex.pos
+            body = req.raw.read(decode_content=False) if gzipped else req.content
+        except urllib3.exceptions.HTTPError as ex:
+            # a RequestException, so @retry refetches a broken download
+            raise requests.exceptions.ConnectionError(
+                f"download of {req.url} broke off: {ex!r}"
             ) from ex
+        # Parsing holds the GIL, so parallel parses finish no sooner. One at a
+        # time keeps one dump of objects in memory instead of one per thread.
+        with self.parse_lock:
+            try:
+                if gzipped:
+                    body = gzip.decompress(body)
+                dump = orjson.loads(body)
+            except (orjson.JSONDecodeError, EOFError, OSError, zlib.error) as ex:
+                # a RequestException, so @retry refetches a truncated dump
+                raise requests.exceptions.ContentDecodingError(
+                    f"bad dump from {req.url}: {ex!r}"
+                ) from ex
+            del body
+            if isinstance(dump, dict) and isinstance(dump.get("auctions"), list):
+                dump["auctions"] = [a for a in dump["auctions"] if self.is_wanted(a)]
+            return dump
+
+    def is_wanted(self, auction):
+        item = auction["item"]
+        if item["id"] in self.wanted_items:
+            return True
+        # every caged battle pet is item 82800; the species says which pet
+        return item["id"] == 82800 and item.get("pet_species_id") in self.wanted_pets
 
     def wait_for_rate_limit(self):
         with self.rate_lock:

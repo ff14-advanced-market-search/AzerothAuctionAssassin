@@ -9,6 +9,7 @@ from utils.helpers import (
     get_wow_russian_realm_ids,
     create_embed,
     split_list,
+    release_free_memory,
 )
 from utils.ilvl_resolver import resolve_post_midnight_ilvl
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -250,7 +251,9 @@ class Alerts(QThread):
             pet_ilvl_ah_buyouts = []
 
             if len(auctions) == 0:
-                print(f"no listings found on {connected_id} of {mega_data.REGION}")
+                print(
+                    f"no watched listings found on {connected_id} of {mega_data.REGION}"
+                )
                 return
 
             def add_price_to_dict(price, item_id, price_dict, is_pet=False):
@@ -915,6 +918,7 @@ class Alerts(QThread):
                         for connected_id in dict.fromkeys(matching_realms):
                             pool.submit(pull_single_realm_data, connected_id)
                         pool.shutdown(wait=True)
+                        release_free_memory()
                         # Short sleep between cycles; skipping processing speeds things up but may lead to more 429s
                         time.sleep(5)
 
@@ -954,6 +958,7 @@ class Alerts(QThread):
             for connected_id in set(mega_data.WOW_SERVER_NAMES.values()):
                 pool.submit(pull_single_realm_data, connected_id)
             pool.shutdown(wait=True)
+            release_free_memory()
 
         self.progress.emit("Setting data and\nconfig variables!")
         print("Sleep 10 sec on start to avoid spamming the api")

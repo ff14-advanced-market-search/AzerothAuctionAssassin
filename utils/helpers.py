@@ -1,3 +1,5 @@
+import ctypes
+import gc
 import time
 
 
@@ -57,3 +59,12 @@ def create_embed(title, description, fields):
 
 def split_list(lst, max_size):
     return [lst[i : i + max_size] for i in range(0, len(lst), max_size)]
+
+
+def release_free_memory():
+    """Hand freed heap back to the OS; glibc otherwise keeps it between scans."""
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError, TypeError):
+        pass  # not glibc (Windows, macOS, musl)

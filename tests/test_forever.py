@@ -3,6 +3,7 @@
 import io
 import json
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -125,6 +126,9 @@ class ForeverTests(unittest.TestCase):
         data.forever_failures = {}
         data.WOW_SERVER_NAMES = {"Items": 110}
         data.upload_timers = {}
+        data.parse_lock = threading.Lock()
+        data.wanted_items = {1}
+        data.wanted_pets = set()
         data.session = Mock()
         data.check_access_token = Mock(return_value="test")
         data.wait_for_rate_limit = Mock()
@@ -274,6 +278,9 @@ class ForeverTests(unittest.TestCase):
         data.forever_failures = {}
         data.WOW_SERVER_NAMES = forever.FOREVER_MARKETS
         data.upload_timers = {}
+        data.parse_lock = threading.Lock()
+        data.wanted_items = {1}
+        data.wanted_pets = set()
         data.session = Mock()
         data.check_access_token = Mock(return_value="test")
         data.wait_for_rate_limit = Mock()
@@ -283,7 +290,7 @@ class ForeverTests(unittest.TestCase):
             r.status_code = status
             r.url = "https://example.test"
             r.headers["Last-Modified"] = "Fri, 06 Nov 2026 14:00:00 GMT"
-            r.raw = io.BytesIO(b'{"auctions":[{"id":1}]}')
+            r.raw = io.BytesIO(b'{"auctions":[{"item":{"id":1}}]}')
             return r
 
         data.session.get.side_effect = [
@@ -293,8 +300,8 @@ class ForeverTests(unittest.TestCase):
             response(304),
         ]
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(data.get_listings_single(110), [{"id": 1}])
-            self.assertEqual(data.get_listings_single(-110), [{"id": 1}])
+            self.assertEqual(data.get_listings_single(110), [{"item": {"id": 1}}])
+            self.assertEqual(data.get_listings_single(-110), [{"item": {"id": 1}}])
             self.assertIsNone(data.get_listings_single(110))
             self.assertIsNone(data.get_listings_single(-110))
         self.assertEqual(set(data.upload_timers), {110, -110})

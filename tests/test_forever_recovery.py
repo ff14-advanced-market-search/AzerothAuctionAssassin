@@ -64,6 +64,7 @@ class RecoverySchedulingTests(unittest.TestCase):
             "ThreadPoolExecutor": Pool,
             "is_in_scan_window": lambda *args: True,
             "pull_single_realm_data": pull,
+            "release_free_memory": Mock(),
             "time": SimpleNamespace(sleep=lambda _: setattr(owner, "running", False)),
         }
         exec(compile(ast.Module(body=[main], type_ignores=[]), "scheduler", "exec"), ns)
