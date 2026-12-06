@@ -1,12 +1,15 @@
 """Regression tests for conditional auction polling (no live API calls)."""
 
+import gzip
 import io
+import threading
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
 import orjson
 import requests
+import urllib3
 
 from utils.mega_data_setup import MegaData
 
@@ -19,6 +22,9 @@ class ConditionalPollingTests(unittest.TestCase):
         self.data.FACTION = "all"
         self.data.WOW_SERVER_NAMES = {"Test Realm": 123}
         self.data.upload_timers = {}
+        self.data.parse_lock = threading.Lock()
+        self.data.wanted_items = {2, 6, 7, 22, 42}
+        self.data.wanted_pets = {3}
         self.data.session = Mock()
         self.data.check_access_token = Mock(return_value="test-token")
         self.data.wait_for_rate_limit = Mock()
@@ -50,10 +56,14 @@ class ConditionalPollingTests(unittest.TestCase):
         for changed_index in range(3):
             with self.subTest(changed_index=changed_index):
                 responses = [self.response(304) for _ in range(3)]
-                responses[changed_index] = self.response(auctions=[{"id": 42}])
+                responses[changed_index] = self.response(
+                    auctions=[{"item": {"id": 42}}]
+                )
                 self.data.session.get.reset_mock()
                 self.data.session.get.side_effect = responses
-                self.assertEqual(self.data.get_listings_single(123), [{"id": 42}])
+                self.assertEqual(
+                    self.data.get_listings_single(123), [{"item": {"id": 42}}]
+                )
                 self.assertEqual(self.data.session.get.call_count, 3)
                 for response in responses:
                     response.close.assert_called_once()
@@ -73,12 +83,13 @@ class ConditionalPollingTests(unittest.TestCase):
 
     def test_classic_timestamps_and_fallback_are_independent(self):
         self.data.session.get.side_effect = [
-            self.response(minute=0, auctions=[{"id": 2}]),
-            self.response(minute=0, auctions=[{"id": 6}]),
-            self.response(minute=5, auctions=[{"id": 7}]),
+            self.response(minute=0, auctions=[{"item": {"id": 2}}]),
+            self.response(minute=0, auctions=[{"item": {"id": 6}}]),
+            self.response(minute=5, auctions=[{"item": {"id": 7}}]),
         ]
         self.assertEqual(
-            self.data.get_listings_single(123), [{"id": 2}, {"id": 6}, {"id": 7}]
+            self.data.get_listings_single(123),
+            [{"item": {"id": 2}}, {"item": {"id": 6}}, {"item": {"id": 7}}],
         )
         for call in self.data.session.get.call_args_list:
             self.assertNotIn("If-Modified-Since", call.kwargs["headers"])
@@ -89,11 +100,11 @@ class ConditionalPollingTests(unittest.TestCase):
         unchanged = self.response(minute=0, content=b"must not be parsed")
         self.data.session.get.reset_mock()
         self.data.session.get.side_effect = [
-            self.response(minute=2, auctions=[{"id": 22}]),
+            self.response(minute=2, auctions=[{"item": {"id": 22}}]),
             unchanged,
             self.response(304),
         ]
-        self.assertEqual(self.data.get_listings_single(123), [{"id": 22}])
+        self.assertEqual(self.data.get_listings_single(123), [{"item": {"id": 22}}])
         expected_minutes = [0, 0, 5]
         for call, minute in zip(self.data.session.get.call_args_list, expected_minutes):
             self.assertEqual(
@@ -128,11 +139,13 @@ class ConditionalPollingTests(unittest.TestCase):
                 self.data.upload_timers.clear()
                 unchanged = self.response(minute=0, content=b"must not be parsed")
                 self.data.session.get.side_effect = [
-                    self.response(minute=0, auctions=[{"id": 42}]),
+                    self.response(minute=0, auctions=[{"item": {"id": 42}}]),
                     unchanged,
                     self.response(304),
                 ]
-                self.assertEqual(self.data.get_listings_single(realm), [{"id": 42}])
+                self.assertEqual(
+                    self.data.get_listings_single(realm), [{"item": {"id": 42}}]
+                )
                 self.assertIn(realm, self.data.upload_timers)
                 self.assertIsNone(self.data.get_listings_single(realm))
                 self.assertIsNone(self.data.get_listings_single(realm))
@@ -166,15 +179,75 @@ class ConditionalPollingTests(unittest.TestCase):
                 self.data.upload_timers.clear()
                 self.data.session.get.reset_mock()
                 bad = self.response(minute=0, content=b'{"auctions": [')
-                good = self.response(minute=0, auctions=[{"id": 42}])
+                good = self.response(minute=0, auctions=[{"item": {"id": 42}}])
                 self.data.session.get.side_effect = [bad, good]
-                self.assertEqual(self.data.get_listings_single(realm), [{"id": 42}])
+                self.assertEqual(
+                    self.data.get_listings_single(realm), [{"item": {"id": 42}}]
+                )
                 self.assertEqual(self.data.session.get.call_count, 2)
                 for call in self.data.session.get.call_args_list:
                     self.assertNotIn("If-Modified-Since", call.kwargs["headers"])
                 bad.close.assert_called_once()
                 good.close.assert_called_once()
                 self.assertIn(realm, self.data.upload_timers)
+
+    @staticmethod
+    def gzipped_response(content, minute=0):
+        response = requests.Response()
+        response.status_code = 200
+        response.url = "https://example.test/auctions"
+        response.headers["last-modified"] = f"Sat, 10 Oct 2026 10:{minute:02d}:00 GMT"
+        response.headers["Content-Encoding"] = "gzip"
+        response.raw = urllib3.response.HTTPResponse(
+            body=io.BytesIO(gzip.compress(content)),
+            headers={"Content-Encoding": "gzip"},
+            preload_content=False,
+        )
+        response.close = Mock(wraps=response.close)
+        return response
+
+    def test_dump_keeps_only_watched_listings(self):
+        auctions = [
+            {"item": {"id": 42}, "buyout": 1},
+            {"item": {"id": 43}, "buyout": 2},
+            {"item": {"id": 82800, "pet_species_id": 3}, "buyout": 3},
+            {"item": {"id": 82800, "pet_species_id": 4}, "buyout": 4},
+            {"item": {"id": 82800}, "buyout": 5},
+        ]
+        self.data.REGION = "NA"
+        for gzipped in [False, True]:
+            with self.subTest(gzipped=gzipped):
+                if gzipped:
+                    response = self.gzipped_response(
+                        orjson.dumps({"auctions": auctions})
+                    )
+                else:
+                    response = self.response(auctions=auctions)
+                self.data.session.get.return_value = response
+                self.data.upload_timers.clear()
+                self.assertEqual(
+                    self.data.get_listings_single(123), [auctions[0], auctions[2]]
+                )
+
+    def test_truncated_gzip_dump_retries(self):
+        self.data.REGION = "NA"
+        whole = gzip.compress(orjson.dumps({"auctions": [{"item": {"id": 42}}]}))
+        bad = self.gzipped_response(b"")
+        bad.raw = urllib3.response.HTTPResponse(
+            body=io.BytesIO(whole[:-8]),
+            headers={"Content-Encoding": "gzip"},
+            preload_content=False,
+        )
+        good = self.gzipped_response(b"")
+        good.raw = urllib3.response.HTTPResponse(
+            body=io.BytesIO(whole),
+            headers={"Content-Encoding": "gzip"},
+            preload_content=False,
+        )
+        self.data.session.get.side_effect = [bad, good]
+        self.assertEqual(self.data.get_listings_single(123), [{"item": {"id": 42}}])
+        self.assertEqual(self.data.session.get.call_count, 2)
+        self.assertIn(123, self.data.upload_timers)
 
 
 if __name__ == "__main__":

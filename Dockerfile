@@ -27,6 +27,10 @@ COPY ./AzerothAuctionAssassinData/* /app/AzerothAuctionAssassinData/
 COPY ./run /app/
 RUN chmod +x /app/*
 
+# 48 scan threads otherwise get a glibc arena each, and those never shrink:
+# ~950 MB held between scans instead of ~200 MB
+ENV MALLOC_ARENA_MAX=2
+
 # make default files
 RUN printf "{}" > /app/AzerothAuctionAssassinData/desired_ilvl.json
 RUN printf "[]" > /app/AzerothAuctionAssassinData/desired_ilvl_list.json
